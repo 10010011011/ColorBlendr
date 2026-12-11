@@ -1,0 +1,81 @@
+name: ThemeLab build
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+concurrency:
+  group: themelab-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Stable signing key
+        run: |
+          base64 -d ci/themelab.p12.b64 > "$RUNNER_TEMP/themelab.p12"
+          keytool -list -keystore "$RUNNER_TEMP/themelab.p12" -storepass themelab | tail -2
+          printf 'storeFile=%s\nstorePassword=themelab\nkeyAlias=themelab\nkeyPassword=themelab\n' "$RUNNER_TEMP/themelab.p12" > keystore.properties
+
+      - name: Build debug APK
+        id: build
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleDebug 2>&1 | tee build.log
+
+      - name: Publish APK (release latest)
+        id: release
+        if: steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          APK=$(find app/build/outputs/apk -name '*.apk' | head -1)
+          cp "$APK" out/ThemeLab-debug.apk
+          gh release delete latest --cleanup-tag -y 2>/dev/null || true
+          gh release create latest out/ThemeLab-debug.apk --prerelease --target "${{ github.sha }}" \
+            --title "ThemeLab latest (run ${{ github.run_number }})" --notes "Commit ${{ github.sha }}"
+
+      - name: Report (release ci-status)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          {
+            if [ "${{ steps.build.outcome }}" = "success" ]; then
+              printf 'OK - run #%s (%s)\nCommit %s\nAPK: %s/%s/releases/download/latest/ThemeLab-debug.apk\n' "${{ github.run_number }}" "$RUN" "${{ github.sha }}" "${{ github.server_url }}" "${{ github.repository }}"
+            else
+              printf 'FAILED - run #%s (%s)\nCommit %s\n\n' "${{ github.run_number }}" "$RUN" "${{ github.sha }}"
+              echo '```'
+              if [ -f build.log ]; then
+                grep -nE '^e: |: error:|error:|What went wrong|Execution failed|Could not |FAILED' build.log | head -60 | cut -c1-300
+                echo '--- tail ---'
+                tail -n 30 build.log | cut -c1-300
+              else
+                echo 'Failed before the Gradle build (see run log).'
+              fi
+              echo '```'
+            fi
+          } > report.md
+          gh release view ci-status >/dev/null 2>&1 || gh release create ci-status --prerelease --title "CI status" --notes "pending" --target "${{ github.sha }}"
+          gh release edit ci-status --notes-file report.md --title "CI status: ${{ steps.build.outcome }} (run ${{ github.run_number }})"
